@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>History 3D Reconstruction - sample scene</title>
+<!--
+  Sample: "Temple on the Hill" (16 s). A hypothetical Doric temple on a hilltop plateau.
+  0-6 s    aerial descent toward the temple, site title
+  6-11 s   eye-level dolly along the flank; columns pass in the foreground
+  11-16 s  front facade; "evidence mode" turns conjectural parts (roof, paint) into blue wireframe
+  The site is invented. Proportions follow general Doric practice; colours and roof are conjecture
+  and are labelled as such on screen. Every frame is a pure function of t.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  #stage { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+import * as THREE from "three";
+
+const Q = new URLSearchParams(location.search);
+const PORTRAIT = Q.get("aspect") === "9:16";
+const W = PORTRAIT ? 1080 : 1920, H = PORTRAIT ? 1920 : 1080;
+const DURATION = 16, FPS = 30;
+const SAFE = PORTRAIT ? { x0: 72, x1: 1008, y0: 140, y1: 1700 } : { x0: 96, x1: 1824, y0: 72, y1: 988 };
+const stage = document.getElementById("stage"); stage.width = W; stage.height = H;
+const ctx = stage.getContext("2d");
+
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const smooth = k => { k = clamp(k); return k * k * (3 - 2 * k); };
+const ease = k => { k = clamp(k); return k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2; };
+
+// Palette: marble, sky, haze, terrain, conjecture blue, type
+const PAL = { marble: 0xEDE6D8, sky0: "#9FC3E6", sky1: "#E8EEF0", haze: 0xDCE4E6, soil: 0x9D8F75, olive: 0x66703F,
+  paintBlue: 0x2B3F6B, paintRed: 0x9A3B2E, terracotta: 0xB0553A, conj: 0x5B8FD6, type: "#FFFFFF", ink: "#1B1A17" };
+
+// seeded value noise for terrain
+const rnd = mulberry32(1871);
+const G = 64, grid = Array.from({ length: G * G }, () => rnd());
+function vnoise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const g = (i, j) => grid[((j % G + G) % G) * G + ((i % G + G) % G)];
+  const sx = xf * xf * (3 - 2 * xf), sy = yf * yf * (3 - 2 * yf);
+  return lerp(lerp(g(xi, yi), g(xi + 1, yi), sx), lerp(g(xi, yi + 1), g(xi + 1, yi + 1), sx), sy);
+}
+const fbm = (x, y) => { let s = 0, a = 0.5; for (let i = 0; i < 5; i++) { s += a * vnoise(x, y); x *= 2.03; y *= 2.03; a *= 0.5; } return s; };
+function heightAt(x, z) {
+  const r = Math.hypot(x / 1.25, z);
+  const plateau = 1 - smooth((r - 42) / 70);           // flat top r < 42
+  const hill = plateau * 0 + (1 - plateau) * (-38 * smooth((r - 42) / 160));
+  return hill + (1 - plateau * 0.92) * (fbm(x * 0.02 + 3, z * 0.02 + 7) - 0.5) * 16 + (fbm(x * 0.15, z * 0.15) - 0.5) * 0.6;
+}
+
+// ---------- three ----------
+const glCanvas = document.createElement("canvas"); glCanvas.width = W; glCanvas.height = H;
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, preserveDrawingBuffer: true, alpha: true });
+renderer.setPixelRatio(1); renderer.setSize(W, H, false); renderer.setClearColor(0, 0);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(PAL.haze, 120, 620);
+const camera = new THREE.PerspectiveCamera(PORTRAIT ? 62 : 40, W / H, 0.3, 2000);
+
+scene.add(new THREE.HemisphereLight(0xCFE3F5, 0x7A6A50, 1.05));
+const sun = new THREE.DirectionalLight(0xFFE7C4, 2.6);
+sun.position.set(-60, 70, 45); sun.target.position.set(0, 0, 0);
+sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -60, right: 60, top: 45, bottom: -45, near: 10, far: 260 });
+sun.shadow.bias = -0.0005; sun.shadow.normalBias = 0.04;
+scene.add(sun, sun.target);
+
+// Terrain with vertex colours (dry soil, grass patches)
+{
+  const geo = new THREE.PlaneGeometry(900, 900, 220, 220); geo.rotateX(-Math.PI / 2);
+  const pos = geo.attributes.position, col = new Float32Array(pos.count * 3);
+  const soil = new THREE.Color(PAL.soil), grass = new THREE.Color(0x7E8450), rock = new THREE.Color(0xB7AA92), c = new THREE.Color();
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i), y = heightAt(x, z); pos.setY(i, y);
+    const n = fbm(x * 0.03 + 11, z * 0.03 + 5);
+    c.copy(soil).lerp(grass, smooth((n - 0.45) / 0.2) * 0.8).lerp(rock, smooth((-y - 14) / 20) * 0.5);
+    col.set([c.r, c.g, c.b], i * 3);
+  }
+  geo.setAttribute("color", new THREE.BufferAttribute(col, 3)); geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95 }));
+  m.receiveShadow = true; scene.add(m);
+}
+
+// ---------- the temple (hexastyle peripteral, 6 x 13) ----------
+const SP = 4.3, NX = 13, NZ = 6, COL_H = 10.2, R0 = 0.95;
+const LEN = (NX - 1) * SP, WID = (NZ - 1) * SP, BASE_Y = 1.35; // three steps of 0.45 m
+const marble = new THREE.MeshStandardMaterial({ color: PAL.marble, roughness: 0.62 });
+const temple = new THREE.Group(); scene.add(temple);
+const add = (mesh, cast = true) => { mesh.castShadow = cast; mesh.receiveShadow = true; temple.add(mesh); return mesh; };
+
+for (let s = 0; s < 3; s++) { // stepped platform (crepidoma)
+  const g = new THREE.BoxGeometry(LEN + 4.6 + (2 - s) * 1.6, 0.45, WID + 4.6 + (2 - s) * 1.6);
+  add(new THREE.Mesh(g, marble)).position.y = 0.225 + s * 0.45;
+}
+// Fluted, tapered column: 20 flutes carved by radial displacement; slight entasis.
+function columnGeometry() {
+  const g = new THREE.CylinderGeometry(R0 * 0.79, R0, COL_H, 80, 24, true);
+  const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const th = Math.atan2(z, x), r = Math.hypot(x, z);
+    const k = (y + COL_H / 2) / COL_H;
+    const entasis = 1 + 0.018 * Math.sin(Math.PI * k);
+    const flute = 1 - 0.045 * Math.pow(Math.abs(Math.sin(th * 10)), 0.6);
+    p.setX(i, Math.cos(th) * r * entasis * flute); p.setZ(i, Math.sin(th) * r * entasis * flute);
+  }
+  g.computeVertexNormals(); return g;
+}
+const colPos = [];
+for (let i = 0; i < NX; i++) for (let j = 0; j < NZ; j++) if (i === 0 || i === NX - 1 || j === 0 || j === NZ - 1) colPos.push([-LEN / 2 + i * SP, -WID / 2 + j * SP]);
+const colMesh = new THREE.InstancedMesh(columnGeometry(), marble, colPos.length);
+const echinus = new THREE.InstancedMesh(new THREE.CylinderGeometry(R0 * 1.05, R0 * 0.8, 0.55, 40), marble, colPos.length);
+const abacus = new THREE.InstancedMesh(new THREE.BoxGeometry(R0 * 2.3, 0.4, R0 * 2.3), marble, colPos.length);
+{
+  const m = new THREE.Matrix4();
+  colPos.forEach(([x, z], i) => {
+    colMesh.setMatrixAt(i, m.makeTranslation(x, BASE_Y + COL_H / 2, z));
+    echinus.setMatrixAt(i, m.makeTranslation(x, BASE_Y + COL_H + 0.275, z));
+    abacus.setMatrixAt(i, m.makeTranslation(x, BASE_Y + COL_H + 0.75, z));
+  });
+  for (const im of [colMesh, echinus, abacus]) add(im);
+}
+const TOP = BASE_Y + COL_H + 0.95; // top of abacus
+// Entablature: architrave, frieze (triglyphs + metopes), cornice
+add(new THREE.Mesh(new THREE.BoxGeometry(LEN + 2.4, 1.4, WID + 2.4), marble)).position.y = TOP + 0.7;
+const friezeCore = add(new THREE.Mesh(new THREE.BoxGeometry(LEN + 2.2, 1.5, WID + 2.2), marble)); friezeCore.position.y = TOP + 2.15;
+// Painted parts are conjecture: one material each so evidence mode can neutralise them.
+const triMat = new THREE.MeshStandardMaterial({ color: PAL.paintBlue, roughness: 0.7 });
+const metMat = new THREE.MeshStandardMaterial({ color: PAL.paintRed, roughness: 0.75 });
+{
+  const triG = new THREE.BoxGeometry(0.85, 1.5, 0.12), metG = new THREE.BoxGeometry(1.25, 1.3, 0.06);
+  const tris = [], mets = [];
+  const run = (n, len, place) => { for (let i = 0; i <= n * 2; i++) { const u = -len / 2 + i * (len / (n * 2)); (i % 2 ? mets : tris).push(place(u)); } };
+  run(NX - 1, LEN, u => [u, (WID + 2.2) / 2 + 0.06, 0]); run(NX - 1, LEN, u => [u, -(WID + 2.2) / 2 - 0.06, 0]);
+  run(NZ - 1, WID, u => [(LEN + 2.2) / 2 + 0.06, u, 1]); run(NZ - 1, WID, u => [-(LEN + 2.2) / 2 - 0.06, u, 1]);
+  const mk = (geo, mat, list) => { // list of [x, z, rotated]
+    const im = new THREE.InstancedMesh(geo, mat, list.length), m = new THREE.Matrix4();
+    list.forEach(([x, z, rot], i) => { m.makeRotationY(rot ? Math.PI / 2 : 0); m.setPosition(x, TOP + 2.15, z); im.setMatrixAt(i, m); });
+    return add(im, false);
+  };
+  mk(triG, triMat, tris);
+  mk(metG, metMat, mets);
+}
+add(new THREE.Mesh(new THREE.BoxGeometry(LEN + 3.2, 0.6, WID + 3.2), marble)).position.y = TOP + 3.2;
+// Cella walls (inner room)
+add(new THREE.Mesh(new THREE.BoxGeometry(LEN - 10, COL_H, WID - 8), marble)).position.y = BASE_Y + COL_H / 2;
+// Roof + pediments: conjecture (no roof survives at this invented site). Solid + wireframe twin.
+const RIDGE = 3.6, ROOF_Y = TOP + 3.5;
+const roofMat = new THREE.MeshStandardMaterial({ color: PAL.terracotta, roughness: 0.8, transparent: true });
+const pedMat = new THREE.MeshStandardMaterial({ color: PAL.marble, roughness: 0.62, transparent: true });
+const conjLine = new THREE.LineBasicMaterial({ color: 0x3F7BD9, transparent: true, opacity: 0, depthTest: false });
+const conjParts = [];
+{
+  const s = new THREE.Shape(); s.moveTo(-(WID + 3.4) / 2, 0); s.lineTo(0, RIDGE); s.lineTo((WID + 3.4) / 2, 0); s.lineTo(-(WID + 3.4) / 2, 0);
+  const roofG = new THREE.ExtrudeGeometry(s, { depth: LEN + 3.4, bevelEnabled: false }); roofG.rotateY(Math.PI / 2); roofG.translate(-(LEN + 3.4) / 2, 0, 0);
+  const roof = add(new THREE.Mesh(roofG, roofMat)); roof.position.y = ROOF_Y;
+  const ped = new THREE.Shape(); ped.moveTo(-(WID + 2.2) / 2, 0); ped.lineTo(0, RIDGE - 0.5); ped.lineTo((WID + 2.2) / 2, 0); ped.lineTo(-(WID + 2.2) / 2, 0);
+  for (const sx of [-1, 1]) {
+    const pg = new THREE.ExtrudeGeometry(ped, { depth: 0.5, bevelEnabled: false }); pg.rotateY(Math.PI / 2);
+    const p = add(new THREE.Mesh(pg, pedMat)); p.position.set(sx * ((LEN + 3.2) / 2) - (sx > 0 ? 0.5 : 0), ROOF_Y + 0.02, 0);
+    const w = new THREE.LineSegments(new THREE.EdgesGeometry(pg), conjLine); w.position.copy(p.position); temple.add(w);
+  }
+  const rw = new THREE.LineSegments(new THREE.EdgesGeometry(roofG, 1), conjLine); rw.position.y = ROOF_Y; temple.add(rw);
+  // roof tile ribs as wire lines, so the wireframe reads as a structure
+  const pts = [];
+  for (let i = 0; i <= 26; i++) { const x = -(LEN + 3.4) / 2 + i * (LEN + 3.4) / 26; pts.push(x, ROOF_Y, -(WID + 3.4) / 2, x, ROOF_Y + RIDGE, 0, x, ROOF_Y + RIDGE, 0, x, ROOF_Y, (WID + 3.4) / 2); }
+  const rib = new THREE.BufferGeometry(); rib.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
+  temple.add(new THREE.LineSegments(rib, conjLine));
+}
+temple.position.y = heightAt(0, 0);
+
+// Olive trees (instanced), seeded, kept off the plateau centre
+{
+  const r = mulberry32(42), N = 260, trunks = [], crowns = [];
+  while (crowns.length < N) {
+    const x = (r() - 0.5) * 520, z = (r() - 0.5) * 520;
+    const d = Math.hypot(x / 1.25, z); if (d < 48 || d > 260) continue;
+    const y = heightAt(x, z), s = 0.8 + r() * 0.7;
+    trunks.push([x, y, z, s]); crowns.push([x, y + 2.6 * s, z, s * (1 + r() * 0.3)]);
+  }
+  const tm = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.18, 0.3, 2.6, 6), new THREE.MeshStandardMaterial({ color: 0x5B4A38, roughness: 1 }), N);
+  const cm = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1.9, 1), new THREE.MeshStandardMaterial({ color: PAL.olive, roughness: 1, flatShading: true }), N);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
+  trunks.forEach(([x, y, z, s], i) => { m.compose(p.set(x, y + 1.3 * s, z), q, sc.set(s, s, s)); tm.setMatrixAt(i, m); });
+  crowns.forEach(([x, y, z, s], i) => { m.compose(p.set(x, y, z), q, sc.set(s * 1.25, s * 0.8, s * 1.1)); cm.setMatrixAt(i, m); });
+  tm.castShadow = cm.castShadow = true; scene.add(tm, cm);
+}
+
+// ---------- camera ----------
+const V3 = (x, y, z) => new THREE.Vector3(x, y, z);
+const ty = heightAt(0, 0);
+const SHOTS = [
+  { a: 0, b: 6, wide: [V3(-150, 70, 150), V3(-88, 30, 92), V3(0, 8, 0), V3(0, 6, 0)], tall: [V3(-170, 85, 175), V3(-104, 40, 110), V3(0, 12, 0), V3(0, 8, 0)] },
+  { a: 6, b: 11, wide: [V3(-34, 1.8, 17.5), V3(6, 1.8, 17.5), V3(-6, 7.5, 2), V3(34, 7.5, 2)], tall: [V3(-36, 1.8, 19), V3(2, 1.8, 19), V3(-10, 9.5, 2), V3(28, 9.5, 2)] },
+  { a: 11, b: 16, wide: [V3(-92, 5.5, 22), V3(-74, 6.5, 12), V3(-20, 10, 0), V3(-20, 10.5, 0)], tall: [V3(-96, 6, 14), V3(-80, 7.5, 7), V3(-20, 11, 0), V3(-20, 11.5, 0)] },
+];
+function poseCamera(t) {
+  const s = SHOTS.find(s => t < s.b) || SHOTS[2], r = PORTRAIT ? s.tall : s.wide;
+  const k = s.a === 6 ? clamp((t - s.a) / (s.b - s.a)) * 0.6 + ease((t - s.a) / (s.b - s.a)) * 0.4 : ease((t - s.a) / (s.b - s.a));
+  camera.position.lerpVectors(r[0], r[1], k).add(V3(0, ty, 0));
+  camera.lookAt(new THREE.Vector3().lerpVectors(r[2], r[3], k).add(V3(0, ty, 0)));
+  camera.updateMatrixWorld();
+  return s;
+}
+
+// evidence mode: conjectural parts go to blue wireframe
+function evidence(t) {
+  const e = smooth((t - 12.4) / 1.0);
+  roofMat.opacity = 1 - 0.9 * e; pedMat.opacity = 1 - 0.85 * e; conjLine.opacity = e;
+  roofMat.depthWrite = pedMat.depthWrite = e < 0.5;
+  const neutral = new THREE.Color(PAL.marble);
+  triMat.color.set(PAL.paintBlue).lerp(neutral, e * 0.85); metMat.color.set(PAL.paintRed).lerp(neutral, e * 0.85);
+  return e;
+}
+
+// ---------- 2D ----------
+let textBoxes = [];
+const SERIF = 'Georgia, "Times New Roman", serif', SANS = '"Helvetica Neue", Arial, sans-serif';
+function text(str, x, y, { size = 36, weight = 400, color = PAL.type, align = "left", alpha = 1, font = SERIF, italic = false, shadow = true } = {}) {
+  if (alpha <= 0.01) return 0;
+  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = color; ctx.font = `${italic ? "italic " : ""}${weight} ${size}px ${font}`;
+  const w = ctx.measureText(str).width, x0 = align === "center" ? x - w / 2 : align === "right" ? x - w : x;
+  if (shadow) { ctx.shadowColor = "rgba(0,0,0,0.55)"; ctx.shadowBlur = 10; ctx.shadowOffsetY = 2; }
+  ctx.fillText(str, x0, y); ctx.restore();
+  textBoxes.push({ text: str, x: x0, y: y - size * 0.8, w, h: size }); return w;
+}
+function proj(v) { const p = v.clone().add(V3(0, ty, 0)).project(camera); return { x: (p.x * 0.5 + 0.5) * W, y: (-p.y * 0.5 + 0.5) * H }; }
+
+function chip(x, y, label, kind, alpha) {
+  ctx.save(); ctx.globalAlpha = alpha;
+  ctx.fillStyle = "rgba(20,22,26,0.62)"; ctx.fillRect(x - 14, y - 34, 380, 50);
+  if (kind === "solid") { ctx.fillStyle = "#EDE6D8"; ctx.fillRect(x, y - 24, 30, 30); }
+  else { ctx.strokeStyle = "#5B8FD6"; ctx.lineWidth = 3; ctx.strokeRect(x + 1.5, y - 22.5, 27, 27); ctx.beginPath(); for (let k = -24; k < 30; k += 8) { ctx.moveTo(x + Math.max(0, k), y + 6 - Math.max(0, -k)); ctx.lineTo(x + Math.min(30, k + 30), y - 24 + Math.max(0, -k) * 0 - Math.min(0, k)); } ctx.stroke(); }
+  ctx.restore();
+  text(label, x + 46, y, { size: 26, font: SANS, weight: 600, alpha, shadow: false });
+}
+
+function overlays(t, e) {
+  textBoxes = [];
+  const fade = (a, b, f = 0.6) => smooth((t - a) / f) * (1 - smooth((t - b + f) / f));
+  const S = SAFE;
+  // Site title (shot 1)
+  const a1 = fade(1.0, 5.6, 0.8);
+  text("TEMPLE ON THE HILL", S.x0, S.y1 - (PORTRAIT ? 150 : 70), { size: PORTRAIT ? 58 : 64, weight: 700, alpha: a1 });
+  text("A hypothetical Doric temple, reconstructed as a model", S.x0, S.y1 - (PORTRAIT ? 100 : 22), { size: PORTRAIT ? 30 : 32, italic: true, alpha: a1 });
+  // Flank (shot 2): measured spacing
+  const a2 = fade(6.8, 10.7);
+  if (a2 > 0) {
+    const p0 = proj(V3(-LEN / 2 + 4 * SP, BASE_Y + 0.4, WID / 2 + 0.2)), p1 = proj(V3(-LEN / 2 + 5 * SP, BASE_Y + 0.4, WID / 2 + 0.2));
+    ctx.save(); ctx.globalAlpha = a2; ctx.strokeStyle = "#FFFFFF"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); for (const p of [p0, p1]) { ctx.moveTo(p.x, p.y - 12); ctx.lineTo(p.x, p.y + 12); } ctx.stroke(); ctx.restore();
+    text("4.3 m between column axes (model)", (p0.x + p1.x) / 2, Math.max(p0.y, p1.y) + 52, { size: PORTRAIT ? 30 : 32, font: SANS, weight: 600, align: "center", alpha: a2 });
+  }
+  // Facade (shot 3): evidence legend + callouts
+  const a3 = fade(12.0, 16.5);
+  const lx = PORTRAIT ? S.x0 + 14 : S.x1 - 380, ly = S.y0 + 50;
+  chip(lx, ly, "Evidence: column plan", "solid", a3);
+  chip(lx, ly + 64, "Conjecture: roof, paint", "wire", a3);
+  const a4 = fade(13.2, 16.5);
+  if (a4 > 0) {
+    const r = proj(V3(-LEN / 2 - 1.7, ROOF_Y + RIDGE * 0.55, -3));
+    const tx = PORTRAIT ? S.x0 + 20 : r.x - 260, tY = PORTRAIT ? r.y - 170 : r.y - 120;
+    ctx.save(); ctx.globalAlpha = a4; ctx.strokeStyle = "#9CC0F0"; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(r.x, r.y); ctx.lineTo(tx + 120, tY + 12); ctx.stroke();
+    ctx.fillStyle = "#9CC0F0"; ctx.beginPath(); ctx.arc(r.x, r.y, 6, 0, 7); ctx.fill(); ctx.restore();
+    ctx.save(); ctx.globalAlpha = a4 * 0.78; ctx.fillStyle = "#14202E"; ctx.fillRect(tx - 16, tY - 66, 350, 92); ctx.fillStyle = "#5B8FD6"; ctx.fillRect(tx - 16, tY - 66, 5, 92); ctx.restore();
+    text("Roof form inferred from", tx, tY - 30, { size: 28, font: SANS, weight: 600, color: "#E3EEFF", alpha: a4, shadow: false });
+    text("comparable temples", tx, tY, { size: 28, font: SANS, weight: 600, color: "#E3EEFF", alpha: a4, shadow: false });
+  }
+  // Fade in from black
+  const fin = 1 - smooth(t / 0.6);
+  let dip = fin; for (const c of [6, 11]) dip = Math.max(dip, 1 - smooth(Math.abs(t - c) / 0.18));
+  if (dip > 0) { ctx.fillStyle = `rgba(0,0,0,${dip})`; ctx.fillRect(0, 0, W, H); }
+}
+
+function sky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, PAL.sky0); g.addColorStop(0.62, PAL.sky1); g.addColorStop(1, "#E9E4DA");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+function renderAt(t) {
+  t = clamp(t, 0, DURATION - 1e-4);
+  poseCamera(t); const e = evidence(t);
+  renderer.render(scene, camera);
+  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = 1;
+  sky(); ctx.drawImage(glCanvas, 0, 0);
+  // gentle warm grade + vignette
+  const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.4, W / 2, H / 2, Math.hypot(W, H) * 0.62);
+  vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(30,20,10,0.38)");
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  overlays(t, e);
+}
+
+window.__scene = {
+  duration: DURATION, fps: FPS, width: W, height: H, renderAt, ready: Promise.resolve(),
+  events: [
+    { t: 0.0, sfx: "wind_bed_in", gain: -22 }, { t: 1.0, sfx: "title_soft_hit", gain: -16 },
+    { t: 6.0, sfx: "cut_air", gain: -20 }, { t: 7.0, sfx: "measure_tick", gain: -18 },
+    { t: 11.0, sfx: "cut_air", gain: -20 }, { t: 12.4, sfx: "evidence_shimmer", gain: -15 },
+  ],
+  texts: (t) => { renderAt(t); return textBoxes.slice(); },
+};
+if (!Q.has("capture")) {
+  const t0 = performance.now();
+  const loop = () => { renderAt(((performance.now() - t0) / 1000) % DURATION); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+} else renderAt(0);
+</script>
+</body>
+</html>
